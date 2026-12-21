@@ -5,6 +5,7 @@
 import fcntl
 import json
 import os
+import tempfile
 
 
 def write_to_log(log_file_path, msg, newline=True):
@@ -31,22 +32,45 @@ def write_to_log(log_file_path, msg, newline=True):
 
 
 def write_to_json(json_path, json_data):
-    """Lock and update a json file, create it if doesn't exist."""
-    json_fd = ""
+    """Lock and atomically update a json file, creating it if it doesn't exist."""
+    json_dir = os.path.dirname(os.path.abspath(json_path))
+    lock_path = f"{json_path}.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
     try:
-        json_fd = os.open(json_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        fcntl.flock(json_fd, fcntl.LOCK_EX)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-        with os.fdopen(json_fd, "w") as file:
-            json.dump(json_data, file, sort_keys=True, indent=4)
-    except Exception:
-        json_fd = os.open(json_path, os.O_APPEND | os.O_RDWR)
-        fcntl.flock(json_fd, fcntl.LOCK_EX)
+        prev_data = {}
+        try:
+            with open(json_path, "r", encoding="utf-8") as existing_file:
+                prev_data = json.load(existing_file)
+            prev_mode = os.stat(json_path).st_mode & 0o777
+        except FileNotFoundError:
+            prev_mode = None
 
-        # json file exists, update previous data and write back
-        with os.fdopen(json_fd, "r+") as file:
-            prev_data = json.load(file)
-            prev_data.update(json_data)
+        prev_data.update(json_data)
 
-            file.truncate(0)
-            json.dump(prev_data, file, sort_keys=True, indent=4)
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=json_dir,
+            prefix=f".{os.path.basename(json_path)}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+                json.dump(prev_data, tmp_file, sort_keys=True, indent=4)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            if prev_mode is not None:
+                os.chmod(tmp_path, prev_mode)
+            else:
+                umask = os.umask(0)
+                os.umask(umask)
+                os.chmod(tmp_path, 0o666 & ~umask)
+
+            os.replace(tmp_path, json_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+    finally:
+        os.close(lock_fd)
